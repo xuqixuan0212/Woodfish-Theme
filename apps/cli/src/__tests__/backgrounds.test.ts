@@ -77,7 +77,7 @@ describe('background storage', () => {
     for (let index = 0; index < 30; index += 1) {
       saveBackground(paths, png(100 + index, 100), `p${index}`);
     }
-    expect(() => saveBackground(paths, png(999, 100), 'one more')).toThrow('最多保存 30 张');
+    expect(() => saveBackground(paths, png(999, 100), 'one more')).toThrow('最多保存 30 个');
     // Saving a picture that is already there is still fine.
     expect(saveBackground(paths, png(100, 100), 'again').name).toBe('again');
   });
@@ -119,6 +119,27 @@ describe('background binding answers', () => {
     expect(answerBackgroundRequest(store(), { type: 'get', nonce: 'n-5', id })?.reply.ok).toBe(
       false
     );
+  });
+
+  it('round-trips MP4 larger than the image limit through the background binding', () => {
+    const video = Buffer.alloc(7 * 1024 * 1024);
+    video.writeUInt32BE(24, 0);
+    video.write('ftypmp42', 4);
+    const uploaded = answerBackgroundRequest(store(), {
+      type: 'upload',
+      nonce: 'video-upload',
+      name: 'loop.mp4',
+      data: video.toString('base64'),
+    });
+    expect(uploaded?.reply.ok).toBe(true);
+    const id = uploaded?.reply.ok ? uploaded.reply.id : '';
+    expect(answerBackgroundRequest(store(), { type: 'list', nonce: 'video-list' })?.reply).toEqual({
+      ok: true,
+      entries: [{ id, name: 'loop.mp4', video: true }],
+    });
+    const loaded = answerBackgroundRequest(store(), { type: 'get', nonce: 'video-get', id })?.reply;
+    expect(loaded?.ok && loaded.type).toBe('video/mp4');
+    expect(loaded?.ok && Buffer.from(loaded.data ?? '', 'base64').equals(video)).toBe(true);
   });
 
   it('ignores malformed requests and refuses bad data', () => {

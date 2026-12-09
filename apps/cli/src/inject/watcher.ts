@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import {
   CODEX_BACKGROUND_BINDING,
+  CODEX_BACKGROUND_VIDEO_MAX_BYTES,
   CODEX_EFFECTS_RELOAD_KEY,
   CODEX_LOG_BINDING,
   CODEX_RELOAD_BINDING,
@@ -12,7 +13,6 @@ import {
   isCodexBackgroundId,
   normalizeCodexSettings,
 } from '@woodfish/chatgpt-app';
-import { BACKGROUND_IMAGE_LIMITS } from '@woodfish/theme-core';
 import { CdpConnection, CdpEvent, WebSocketConstructor, evaluate } from '../cdp/client';
 import { fetchVersion } from '../cdp/http';
 import { isMainWindowTarget, validateDebuggerUrl } from '../cdp/targets';
@@ -59,8 +59,9 @@ interface RefreshRequest {
 }
 
 const SELF_WRITE_WINDOW_MS = 2500;
+const VIDEO_GPU_CHECK_MS = 2000;
 const MAX_BINDING_PAYLOAD = 4096;
-const MAX_BACKGROUND_PAYLOAD = Math.ceil((BACKGROUND_IMAGE_LIMITS.maxStoredBytes * 4) / 3) + 1024;
+const MAX_BACKGROUND_PAYLOAD = Math.ceil(CODEX_BACKGROUND_VIDEO_MAX_BYTES / 3) * 4 + 1024;
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const NONCE = /^[A-Za-z0-9-]{1,64}$/;
 
@@ -86,14 +87,19 @@ export function answerBackgroundRequest(
     if (type === 'list') {
       return {
         nonce,
-        reply: { ok: true, entries: store.list().map((e) => ({ id: e.id, name: e.name })) },
+        reply: {
+          ok: true,
+          entries: store
+            .list()
+            .map(({ id, name, video }) => ({ id, name, ...(video && { video }) })),
+        },
       };
     }
     if (type === 'get') {
       const pic = isCodexBackgroundId(id) ? store.get(id) : null;
       return pic
         ? { nonce, reply: { ok: true, type: pic.type, data: pic.data.toString('base64') } }
-        : fail('找不到这张背景图片');
+        : fail('找不到这个背景');
     }
     if (type === 'upload') {
       if (typeof data !== 'string' || !BASE64.test(data)) return fail('图片数据无效');
@@ -190,6 +196,51 @@ export async function startWatcher(options: WatcherOptions): Promise<RunningWatc
 
   let snapshot: WatcherSnapshot = { ...readDiskSnapshot(), revision: revisionCounter };
   let stopped = false;
+  let lastGpuCrashCount: number | undefined;
+  let checkedBackgroundId: string | undefined;
+  let watchingVideo = false;
+  let checkingGpu = false;
+
+  async function checkVideoGpu(): Promise<void> {
+    if (stopped || connection.isClosed || !options.backgrounds || checkingGpu) return;
+    const backgroundId = snapshot.settings.backgroundImage;
+    if (backgroundId !== checkedBackgroundId) {
+      watchingVideo = options.backgrounds
+        .list()
+        .some((entry) => entry.id === backgroundId && entry.video);
+      checkedBackgroundId = backgroundId;
+      lastGpuCrashCount = undefined;
+    }
+    if (!watchingVideo) return;
+
+    checkingGpu = true;
+    try {
+      const info = (await connection.send('SystemInfo.getInfo')) as {
+        gpu?: { auxAttributes?: { processCrashCount?: number } };
+      };
+      const count = info.gpu?.auxAttributes?.processCrashCount;
+      if (
+        stopped ||
+        snapshot.settings.backgroundImage !== backgroundId ||
+        typeof count !== 'number'
+      )
+        return;
+      const previous = lastGpuCrashCount;
+      lastGpuCrashCount = count;
+      if (previous === undefined || count <= previous) return;
+      log('检测到 Chromium GPU 进程重启，检查当前视频背景');
+      const expr = `globalThis.__woodfishCodexController?.fallbackVideoBackground?.(${toScriptLiteral(backgroundId)})`;
+      await Promise.allSettled(
+        [...pages.values()].map((page) => evaluate(connection, expr, page.sessionId))
+      );
+    } finally {
+      checkingGpu = false;
+    }
+  }
+
+  const pollVideoGpu = (): void => {
+    void checkVideoGpu().catch(() => undefined);
+  };
 
   const enqueuePageOp = (page: AttachedPage, task: () => Promise<void>): Promise<void> => {
     const next = page.queue.then(task, task);
@@ -435,6 +486,7 @@ export async function startWatcher(options: WatcherOptions): Promise<RunningWatc
   });
 
   await connection.send('Target.setDiscoverTargets', { discover: true });
+  pollVideoGpu();
   const existing = await connection.send('Target.getTargets');
   for (const info of (existing.targetInfos as TargetInfo[] | undefined) ?? []) await attach(info);
 
@@ -442,6 +494,8 @@ export async function startWatcher(options: WatcherOptions): Promise<RunningWatc
     for (const [id, page] of pages) void enqueuePageOp(page, () => ensureActiveNow(id, page));
   }, options.healthIntervalMs ?? 15000);
   healthTimer.unref();
+  const videoGpuTimer = setInterval(pollVideoGpu, VIDEO_GPU_CHECK_MS);
+  videoGpuTimer.unref();
 
   async function runRefresh(request: RefreshRequest): Promise<void> {
     let nextDisk: DiskSnapshot;
@@ -534,6 +588,7 @@ export async function startWatcher(options: WatcherOptions): Promise<RunningWatc
   });
   const teardown = (): void => {
     clearInterval(healthTimer);
+    clearInterval(videoGpuTimer);
     unwatch?.();
     unwatchEffects?.();
   };

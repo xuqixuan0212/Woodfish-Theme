@@ -1,5 +1,10 @@
 export * from './protocol';
 export {
+  CODEX_BACKGROUND_VIDEO_MAX_BYTES,
+  CODEX_BACKGROUND_VIDEO_TYPE,
+  isBackgroundMp4,
+} from './backgroundVideo';
+export {
   BODY_ROOT_SELECTOR,
   BODY_TEXT_SELECTOR,
   CODE_ROOT_SELECTOR,

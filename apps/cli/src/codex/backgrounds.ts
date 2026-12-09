@@ -2,7 +2,10 @@ import * as fs from 'fs';
 import * as path from 'path';
 import {
   CODEX_DEFAULT_BACKGROUND_ID,
+  CODEX_BACKGROUND_VIDEO_MAX_BYTES,
+  CODEX_BACKGROUND_VIDEO_TYPE,
   CodexBackgroundEntry,
+  isBackgroundMp4,
   isSavedBackgroundId,
 } from '@woodfish/chatgpt-app';
 import {
@@ -21,14 +24,16 @@ const INDEX_FILE = 'index.json';
 const NAME_LIMIT = 60;
 const MAX_SAVED = 30;
 
-export interface StoredBackground extends CodexBackgroundEntry {
-  type: BackgroundImageType;
-  file: string;
-  bytes: number;
-  width: number;
-  height: number;
-  addedAt: string;
-}
+type BackgroundFormat =
+  | { video: true; type: typeof CODEX_BACKGROUND_VIDEO_TYPE }
+  | { video?: never; type: BackgroundImageType; width: number; height: number };
+
+export type StoredBackground = CodexBackgroundEntry &
+  BackgroundFormat & {
+    file: string;
+    bytes: number;
+    addedAt: string;
+  };
 
 export class BackgroundError extends Error {}
 
@@ -72,32 +77,42 @@ const cleanName = (name: string): string =>
     .filter((ch) => ch >= ' ' && ch !== '\u007f')
     .join('')
     .trim()
-    .slice(0, NAME_LIMIT) || '背景图片';
+    .slice(0, NAME_LIMIT) || '背景';
 
-export function saveBackground(paths: WoodfishPaths, data: Buffer, name: string): StoredBackground {
+function backgroundFormat(data: Buffer): BackgroundFormat & { extension: string } {
+  if (isBackgroundMp4(data)) {
+    if (data.length > CODEX_BACKGROUND_VIDEO_MAX_BYTES) {
+      throw new BackgroundError('MP4 视频需在 40 MB 以内');
+    }
+    return { video: true, type: CODEX_BACKGROUND_VIDEO_TYPE, extension: 'mp4' } as const;
+  }
   if (!data.length || data.length > BACKGROUND_IMAGE_LIMITS.maxStoredBytes) {
     throw new BackgroundError('图片大小不对（应在 6 MB 以内）');
   }
+
   const info = readBackgroundImageInfo(data);
-  if (!info) throw new BackgroundError('只支持 JPG、PNG 和 WebP 图片');
+  if (!info) throw new BackgroundError('只支持 JPG、PNG 和 WebP 图片，或 MP4 视频');
   if (needsBackgroundCompression(info, data.length)) {
     throw new BackgroundError(
       `图片需要先缩小（${info.width}×${info.height}，${(data.length / 1048576).toFixed(1)} MB）`
     );
   }
+  return { ...info, extension: backgroundImageExtension(info.type) };
+}
+
+export function saveBackground(paths: WoodfishPaths, data: Buffer, name: string): StoredBackground {
+  const { extension, ...format } = backgroundFormat(data);
   const id = sha256(data).slice(0, 12);
   const others = readIndex(paths).filter((c) => c.id !== id);
   if (others.length >= MAX_SAVED) {
-    throw new BackgroundError(`最多保存 ${MAX_SAVED} 张背景图片，请先删除不用的`);
+    throw new BackgroundError(`最多保存 ${MAX_SAVED} 个背景，请先删除不用的`);
   }
   const entry: StoredBackground = {
     id,
     name: cleanName(name),
-    type: info.type,
-    file: `${id}.${backgroundImageExtension(info.type)}`,
+    ...format,
+    file: `${id}.${extension}`,
     bytes: data.length,
-    width: info.width,
-    height: info.height,
     addedAt: new Date().toISOString(),
   };
   writeFileAtomic(path.join(backgroundsDir(paths), entry.file), data);
@@ -120,7 +135,7 @@ export function removeBackground(paths: WoodfishPaths, id: string): boolean {
 export function readBackground(
   paths: WoodfishPaths,
   id: string
-): { type: BackgroundImageType; data: Buffer } | null {
+): { type: StoredBackground['type']; data: Buffer } | null {
   const entry = readIndex(paths).find((c) => c.id === id);
   const file = entry ? path.join(backgroundsDir(paths), entry.file) : null;
   const data =
@@ -129,8 +144,12 @@ export function readBackground(
       : file && fs.existsSync(file)
         ? fs.readFileSync(file)
         : null;
-  const info = data ? readBackgroundImageInfo(data) : null;
-  return data && info && data.length <= BACKGROUND_IMAGE_LIMITS.maxStoredBytes
+  if (!data) return null;
+  if (isBackgroundMp4(data) && data.length <= CODEX_BACKGROUND_VIDEO_MAX_BYTES) {
+    return { type: CODEX_BACKGROUND_VIDEO_TYPE, data };
+  }
+  const info = readBackgroundImageInfo(data);
+  return info && data.length <= BACKGROUND_IMAGE_LIMITS.maxStoredBytes
     ? { type: info.type, data }
     : null;
 }

@@ -1,9 +1,18 @@
-import { DEFAULT_BACKGROUND } from '@woodfish/theme-core';
+import {
+  DEFAULT_BACKGROUND,
+  needsBackgroundCompression,
+  readBackgroundImageInfo,
+} from '@woodfish/theme-core';
 import {
   BackgroundImageError,
   buildBackgroundFillImage,
   resizeBackgroundImage,
 } from '@woodfish/renderer-runtime';
+import {
+  CODEX_BACKGROUND_VIDEO_MAX_BYTES,
+  CODEX_BACKGROUND_VIDEO_TYPE,
+  isBackgroundMp4,
+} from '../backgroundVideo';
 import { CodexBackgroundEntry } from '../protocol';
 import {
   CODEX_DEFAULT_BACKGROUND_ID,
@@ -11,11 +20,13 @@ import {
   CodexBackgroundId,
 } from '../settings';
 import { BackgroundStore } from './background';
-import { Look, element, labelBlock } from './panelDom';
+import { Look, element, labelBlock, switchControl } from './panelDom';
 
 export interface BackgroundPanelOptions {
   image: () => CodexBackgroundId;
   choose: (image: CodexBackgroundId) => void;
+  pauseVideoWhenUnfocused: () => boolean;
+  setPauseVideoWhenUnfocused: (pause: boolean) => void;
   store: BackgroundStore;
 }
 
@@ -24,6 +35,32 @@ export interface BackgroundSection {
   sync: () => void;
   dispose: () => void;
 }
+
+export async function prepareBackgroundUpload(file: Blob): Promise<Blob> {
+  const head = new Uint8Array(await file.slice(0, 30).arrayBuffer());
+  if (isBackgroundMp4(head)) {
+    if (file.size > CODEX_BACKGROUND_VIDEO_MAX_BYTES) {
+      throw new BackgroundImageError('MP4 视频需在 40 MB 以内');
+    }
+    return file.slice(0, file.size, CODEX_BACKGROUND_VIDEO_TYPE);
+  }
+  const info = readBackgroundImageInfo(head);
+  // Animated WebP uses a VP8X header with the animation flag set.
+  if (
+    info?.type === 'image/webp' &&
+    String.fromCharCode(...head.subarray(12, 16)) === 'VP8X' &&
+    (head[20] & 0x02) !== 0
+  ) {
+    if (needsBackgroundCompression(info, file.size)) {
+      throw new BackgroundImageError('动态 WebP 需在 3 MB 以内，最长边不超过 2560 像素');
+    }
+    return file.slice(0, file.size, info.type);
+  }
+  return resizeBackgroundImage(file);
+}
+
+const isBackgroundFileType = (type: string): boolean =>
+  type.startsWith('image/') || type === CODEX_BACKGROUND_VIDEO_TYPE;
 
 export function buildBackgroundSection(
   look: Look,
@@ -38,12 +75,18 @@ export function buildBackgroundSection(
   const status = element('div', 'woodfish-background-status', { role: 'status' });
   const tiles = element('div', 'woodfish-settings-tiles woodfish-background-tiles', {
     role: 'radiogroup',
-    'aria-label': '背景图片',
+    'aria-label': '背景素材',
   });
   const input = element('input', '', {
     type: 'file',
-    accept: 'image/jpeg,image/png,image/webp',
+    accept: 'image/jpeg,image/png,image/webp,video/mp4,.mp4',
     hidden: '',
+  });
+  const pauseLabel = '失去焦点时暂停视频背景';
+  const pauseSwitch = switchControl(pauseLabel, { 'data-woodfish-background-pause-video': '' });
+  pauseSwitch.addEventListener('click', () => {
+    options.setPauseVideoWhenUnfocused(!options.pauseVideoWhenUnfocused());
+    sync();
   });
   const say = (text: string): void => {
     status.textContent = text;
@@ -61,13 +104,16 @@ export function buildBackgroundSection(
     return url;
   }
 
-  function tile(id: string, name: string, removable: boolean): HTMLElement {
-    const preview = element('span', 'woodfish-settings-preview woodfish-background-thumb', {
-      'aria-hidden': 'true',
-    });
+  function tile({ id, name, video }: CodexBackgroundEntry, removable: boolean): HTMLElement {
+    const preview = element(
+      'span',
+      'woodfish-settings-preview woodfish-background-thumb',
+      { 'aria-hidden': 'true' },
+      video ? ['MP4'] : []
+    );
     if (id === CODEX_GRADIENT_BACKGROUND_ID) {
       preview.style.backgroundImage = buildBackgroundFillImage(DEFAULT_BACKGROUND.fill);
-    } else {
+    } else if (!video) {
       void thumbnail(id)
         .then((url) => {
           preview.style.backgroundImage = `url("${url}")`;
@@ -94,6 +140,7 @@ export function buildBackgroundSection(
 
   function sync(): void {
     const image = options.image();
+    pauseSwitch.setAttribute('aria-checked', String(options.pauseVideoWhenUnfocused()));
     for (const button of tiles.querySelectorAll<HTMLElement>('[data-woodfish-background]')) {
       button.setAttribute('aria-checked', String(button.dataset.woodfishBackground === image));
     }
@@ -101,9 +148,9 @@ export function buildBackgroundSection(
 
   function renderTiles(): void {
     const children: HTMLElement[] = [
-      tile(CODEX_DEFAULT_BACKGROUND_ID, '彩云', false),
-      tile(CODEX_GRADIENT_BACKGROUND_ID, '彩云渐变', false),
-      ...entries.map((e) => tile(e.id, e.name, true)),
+      tile({ id: CODEX_DEFAULT_BACKGROUND_ID, name: '彩云' }, false),
+      tile({ id: CODEX_GRADIENT_BACKGROUND_ID, name: '彩云渐变' }, false),
+      ...entries.map((entry) => tile(entry, true)),
     ];
     if (store.canSave) {
       children.push(
@@ -118,7 +165,7 @@ export function buildBackgroundSection(
               { 'aria-hidden': 'true' },
               ['+']
             ),
-            element('span', '', {}, ['上传图片…']),
+            element('span', '', {}, ['上传图片或视频…']),
           ]
         )
       );
@@ -130,11 +177,11 @@ export function buildBackgroundSection(
   async function upload(file: File): Promise<void> {
     if (busy) return;
     busy = true;
-    say('正在处理图片……');
+    say('正在处理背景文件……');
     try {
       const id = await store.upload(
-        file.name.slice(0, 60) || '背景图片',
-        await resizeBackgroundImage(file)
+        file.name.slice(0, 60) || '背景',
+        await prepareBackgroundUpload(file)
       );
       if (disposed) return;
       entries = await store.list().catch(() => entries);
@@ -188,7 +235,7 @@ export function buildBackgroundSection(
   const onDragOver = (e: DragEvent): void => {
     if (
       [...(e.dataTransfer?.items ?? [])].some(
-        (i) => i.kind === 'file' && i.type.startsWith('image/')
+        (i) => i.kind === 'file' && (isBackgroundFileType(i.type) || i.type === '')
       )
     ) {
       e.preventDefault();
@@ -198,7 +245,9 @@ export function buildBackgroundSection(
   };
   const onDrop = (e: DragEvent): void => {
     const file =
-      [...(e.dataTransfer?.files ?? [])].find((f) => f.type.startsWith('image/')) ?? null;
+      [...(e.dataTransfer?.files ?? [])].find(
+        (f) => isBackgroundFileType(f.type) || /\.mp4$/i.test(f.name)
+      ) ?? null;
     if (file && store.canSave) {
       e.preventDefault();
       e.stopPropagation();
@@ -226,15 +275,23 @@ export function buildBackgroundSection(
       element('div', `${look.row} woodfish-settings-gallery-row`, {}, [
         labelBlock(
           look,
-          '背景图片',
+          '背景素材',
           store.canSave
-            ? '点选立即换上；也可以上传或把图片拖进窗口。图片只存在本机的 Woodfish 数据目录。开关、透明度和模糊在上面「窗口背景」效果里'
+            ? '支持最长边不超过 2560 像素、3 MB 以内的动态 WebP，以及 40 MB 以内的 MP4。视频会以原画质静音循环播放。'
             : 'Codex++ 用户脚本模式没有后台进程，只能使用默认背景和渐变'
         ),
         tiles,
         input,
         status,
       ]),
+      ...(store.canSave
+        ? [
+            element('div', look.row, {}, [
+              labelBlock(look, pauseLabel, '回到 Codex 后从暂停的位置继续。'),
+              element('div', look.rowRight, {}, [pauseSwitch]),
+            ]),
+          ]
+        : []),
     ],
     sync,
     dispose(): void {

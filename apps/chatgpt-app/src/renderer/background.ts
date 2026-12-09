@@ -1,4 +1,5 @@
 import { base64ToBlob, blobToBase64 } from '@woodfish/renderer-runtime';
+import { CODEX_BACKGROUND_VIDEO_TYPE } from '../backgroundVideo';
 import {
   CODEX_BACKGROUND_BINDING,
   CodexBackgroundEntry,
@@ -54,6 +55,7 @@ function readAnswer(reply: unknown): Answer {
  */
 export function createBackgroundStore(source: CodexOverlaySource): BackgroundStore {
   const blobs = new Map<string, Blob>();
+  let lastVideo: { id: string; blob: Blob } | null = null;
   const pending = new Map<
     string,
     {
@@ -67,6 +69,11 @@ export function createBackgroundStore(source: CodexOverlaySource): BackgroundSto
       ? __WOODFISH_CODEX_DEFAULT_BACKGROUND__
       : null;
   let counter = 0;
+
+  function cache(id: string, blob: Blob): void {
+    if (blob.type === CODEX_BACKGROUND_VIDEO_TYPE) lastVideo = { id, blob };
+    else blobs.set(id, blob);
+  }
 
   function binding(): ((payload: string) => void) | null {
     const candidate = (globalThis as unknown as Record<string, unknown>)[CODEX_BACKGROUND_BINDING];
@@ -108,6 +115,7 @@ export function createBackgroundStore(source: CodexOverlaySource): BackgroundSto
   return {
     canSave: source === 'cdp',
     async get(id: string): Promise<Blob> {
+      if (lastVideo?.id === id) return lastVideo.blob;
       const cached = blobs.get(id);
       if (cached) {
         return cached;
@@ -122,7 +130,7 @@ export function createBackgroundStore(source: CodexOverlaySource): BackgroundSto
         }
         blob = base64ToBlob(answer.data, answer.type);
       }
-      blobs.set(id, blob);
+      cache(id, blob);
       return blob;
     },
     async list(): Promise<CodexBackgroundEntry[]> {
@@ -137,12 +145,13 @@ export function createBackgroundStore(source: CodexOverlaySource): BackgroundSto
       if (typeof answer.id !== 'string') {
         throw new Error('监视进程没有返回图片编号');
       }
-      blobs.set(answer.id, picture);
+      cache(answer.id, picture);
       return answer.id;
     },
     async remove(id: string): Promise<void> {
       await send({ type: 'remove', id });
       blobs.delete(id);
+      if (lastVideo?.id === id) lastVideo = null;
     },
     reply(nonce: string, reply: unknown): void {
       const entry = pending.get(nonce);
@@ -163,6 +172,7 @@ export function createBackgroundStore(source: CodexOverlaySource): BackgroundSto
       }
       pending.clear();
       blobs.clear();
+      lastVideo = null;
     },
   };
 }

@@ -1,4 +1,7 @@
+import { Blob as NodeBlob } from 'buffer';
 import { EffectValues } from '@woodfish/theme-core';
+import { CODEX_BACKGROUND_VIDEO_MAX_BYTES } from '../backgroundVideo';
+import { prepareBackgroundUpload } from '../renderer/backgroundPanel';
 import {
   CODEX_DEFAULT_BACKGROUND_ID,
   CODEX_GRADIENT_BACKGROUND_ID,
@@ -12,6 +15,35 @@ import {
 
 /** The background effect at its defaults (its values come from effects/background). */
 const ON = { enabled: true } as EffectValues;
+
+it('keeps animated WebP bytes intact and rejects files too large to save unchanged', async () => {
+  const webp = Buffer.alloc(30);
+  webp.write('RIFF', 0);
+  webp.write('WEBPVP8X', 8);
+  webp[20] = 0x02;
+  const picture = new NodeBlob([webp]) as unknown as Blob;
+  const upload = await prepareBackgroundUpload(picture);
+  expect(upload.type).toBe('image/webp');
+  expect(Buffer.from(await upload.arrayBuffer())).toEqual(webp);
+
+  const large = new NodeBlob([webp, Buffer.alloc(3 * 1024 * 1024)]) as unknown as Blob;
+  await expect(prepareBackgroundUpload(large)).rejects.toThrow('动态 WebP');
+});
+
+it('passes MP4 over the image size limit through unchanged and enforces its own limit', async () => {
+  const header = Buffer.from('\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00');
+  const data = Buffer.concat([header, Buffer.alloc(4 * 1024 * 1024)]);
+  const video = new NodeBlob([data]) as unknown as Blob;
+  const upload = await prepareBackgroundUpload(video);
+  expect(upload.type).toBe('video/mp4');
+  expect(Buffer.from(await upload.arrayBuffer())).toEqual(data);
+
+  const overLimit = new NodeBlob([
+    header,
+    Buffer.alloc(CODEX_BACKGROUND_VIDEO_MAX_BYTES),
+  ]) as unknown as Blob;
+  await expect(prepareBackgroundUpload(overLimit)).rejects.toThrow('40 MB');
+});
 
 function view(image = CODEX_DEFAULT_BACKGROUND_ID, values: EffectValues | null = ON) {
   return composeCodexCoreView(normalizeCodexSettings({ backgroundImage: image }), {
@@ -97,6 +129,8 @@ describe('buildBackgroundCss', () => {
     expect(cleared.sort()).toEqual(
       [
         'body',
+        'body:has(> #woodfish-codex-background-video[data-woodfish-background-video-ready]:not([data-woodfish-background-video-still]))::before',
+        'body:has(> #woodfish-codex-background-video[data-woodfish-background-video-still] + canvas[data-woodfish-background-video-frame])::before',
         'main.bg-surface',
         '[data-app-shell-main-surface]',
         '[data-codex-history-swipe-page] > .electron\\:bg-surface',

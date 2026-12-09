@@ -189,7 +189,8 @@ export async function startCodexWithPort(
 ): Promise<number> {
   const port = await pickFreePort();
   context.io.out(`正在以本机调试端口 ${port} 启动 Codex……`);
-  platform.launchWithPort(installation, port);
+  const keepBackgroundRendering = !loadSettings(context.paths).codex.pauseVideoWhenUnfocused;
+  platform.launchWithPort(installation, port, keepBackgroundRendering);
   const ready = await waitFor(async () => {
     try {
       const targets = await fetchTargets(port, context.fetchImpl);

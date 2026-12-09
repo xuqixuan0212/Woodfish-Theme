@@ -91,10 +91,11 @@ export type CodexBackgroundRequest =
   | { type: 'upload'; nonce: string; name: string; data: string }
   | { type: 'remove'; nonce: string; id: string };
 
-/** A saved picture as the panel lists it. */
+/** A saved background as the panel lists it. */
 export interface CodexBackgroundEntry {
   id: string;
   name: string;
+  video?: true;
 }
 
 export type CodexBackgroundReply =

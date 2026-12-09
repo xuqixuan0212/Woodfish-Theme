@@ -89,7 +89,7 @@ export const HELP = `Woodfish 桌面工具
 
 窗口背景（图片铺在窗口底下，侧栏和输入框用毛玻璃叠在上面）
   background [list]      查看背景设置和保存的图片
-  background set <路径>  保存一张 JPG / PNG / WebP 并使用（超大图片借助 Codex 页面缩小）
+  background set <路径>  保存并使用 JPG / PNG / WebP 图片或 MP4 视频
   background use <编号>  切换到保存的图片；caiyun 是默认《彩云》，gradient 是彩云渐变
   background reset       恢复默认背景《彩云》和默认数值
   background clear       关闭窗口背景
